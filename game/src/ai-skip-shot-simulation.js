@@ -77,8 +77,18 @@ export function chooseAiShot(stones, team, stonesLeft, hammerTeam, level, rng = 
     // The skip values the resting house, and prefers keeping its own
     // delivered stone in play — a blanked take-out is a wasted rock.
     let value = positionValue(sim.stones, team);
-    if (!sim.shot.out && inHouse(sim.shot)) value += 0.12;
-    if (sim.shot.out) value -= 0.25;
+    if (!sim.shot.out && inHouse(sim.shot)) value += 0.3;
+    if (sim.shot.out) value -= 0.45;
+    // Depth of house beats a cleared house: every extra friendly stone in
+    // the rings is a future point the opponent must spend a rock on.
+    const myInHouse = sim.stones.filter((s) => !s.out && s.team === team && inHouse(s)).length;
+    const theirInHouse = sim.stones.filter((s) => !s.out && s.team !== team && inHouse(s)).length;
+    value += (myInHouse - theirInHouse) * 0.2;
+    // Early in the end a skip builds: guards and draws first, take-outs
+    // only when the opponent is already counting two or more.
+    const building = /Guard|Draw|Freeze|Come around/.test(c.call);
+    if (stonesLeft >= 5 && building) value += 0.38;
+    if (stonesLeft >= 5 && !building && scoreEnd(stones).points < 2) value -= 0.3;
     if (!best || value > best.value) best = { ...c, value };
   }
   const err = AI_LEVELS[level] ?? AI_LEVELS[1];
