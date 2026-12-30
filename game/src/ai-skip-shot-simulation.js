@@ -1,102 +1,100 @@
-// The AI skip: reads the house, calls a shot the way a real skip does —
-// guard, draw, freeze, hit-and-roll, peel — then proves it by simulating
-// every candidate on the same physics the live game uses. Difficulty is
-// delivery error, never a dumber plan, so hard mode genuinely out-curls you.
-import { HACK, HOUSE, distToButton } from './rink-config.js';
-import { simulateShot } from './stone-physics-curl.js';
-import { applySheetBoundaries, inFreeGuardZone, inHouse, positionValue, scoreEnd } from './house-scoring-hammer-rules.js';
+// The AI skip: builds candidate shots (draw, guard, freeze, take-out, peel),
+// plays each one out with the real physics, and calls the best of them.
+import { HOUSE, HACK_X, CENTER_Y, speedForDistance, STONE_R } from "./rink-config.js";
+import { simulateShot } from "./stone-physics-curl.js";
+import { distToButton, inHouse, scoreEnd, evaluatePosition } from "./house-scoring-hammer-rules.js";
 
-export const AI_LEVELS = [
-  { name: 'CLUB', angleError: 0.011, weightError: 0.16 },
-  { name: 'PROVINCIAL', angleError: 0.006, weightError: 0.09 },
-  { name: 'WORLD', angleError: 0.0028, weightError: 0.045 },
-];
-
-/** Aim angle from the hack that sends a stone at a target point, allowing
- *  for the curl a spinning stone will take on the way. */
-function aimAt(target, spin, weight) {
-  const dx = target.x - HACK.x, dy = target.y - HACK.y;
-  const curlAllowance = spin * 0.04 * Math.min(1.4, 4.3 / weight);
-  return Math.atan2(dy, dx) - curlAllowance;
+// Aim angle from the hack at a target point, allowing for curl drift:
+// a spinning stone bends toward its spin side, so aim off by the drift.
+function aimAt(tx, ty, spin, speed) {
+  const drift = spin * Math.min(46, 9000 / Math.max(180, speed));
+  return Math.atan2(ty - drift - CENTER_Y, tx - HACK_X);
 }
 
-function candidateShots(stones, team, stonesLeft, hammerTeam) {
-  const mine = stones.filter((s) => !s.out && s.team === team);
-  const theirs = stones.filter((s) => !s.out && s.team !== team);
-  const result = scoreEnd(stones);
-  const iCount = result.team === team;
-  const list = [];
-  const add = (call, target, weight, spin) => list.push({ call, aim: aimAt(target, spin, weight), weight, spin });
+function candidateShots(stones, team, deliveryNumber) {
+  const shots = [];
+  const opp = stones.filter((s) => s.team !== team && !s.out);
+  const oppInHouse = opp.filter(inHouse).sort((a, b) => distToButton(a) - distToButton(b));
+  const myInHouse = stones.filter((s) => s.team === team && inHouse(s));
+  const distTo = (x) => x - HACK_X;
 
-  // Draws: to the button, and to either side of it behind cover.
-  for (const spin of [1, -1]) {
-    add('Draw to the button', { x: HOUSE.x, y: 0 }, 4.28, spin);
-    add('Draw top four-foot', { x: HOUSE.x - 0.55, y: spin * 0.5 }, 4.12, spin);
-    add('Draw back of the house', { x: HOUSE.x + 0.85, y: -spin * 0.45 }, 4.5, spin);
-  }
-  // Guards: centre guard when counting, corner guard to build a wing.
-  if (iCount || stonesLeft > 4) {
-    add('Centre guard', { x: 10.35, y: 0 }, 3.9, 1);
-    add('Centre guard', { x: 10.35, y: 0 }, 3.9, -1);
-    add('Corner guard', { x: 10.5, y: 1.05 }, 3.95, -1);
-    add('Corner guard', { x: 10.5, y: -1.05 }, 3.95, 1);
-  }
-  // Freeze onto their shot stone; hit and roll off every opponent stone
-  // that matters; peel a guard that is covering their counter.
-  const theirInHouse = theirs.filter(inHouse).sort((a, b) => distToButton(a) - distToButton(b));
-  for (const t of theirInHouse.slice(0, 4)) {
-    add('Freeze to their shot stone', { x: t.x - 0.46, y: t.y }, 4.05, t.y >= 0 ? -1 : 1);
-    for (const roll of [-0.32, 0, 0.32]) {
-      add(roll === 0 ? 'Hit and stay' : 'Hit and roll',
-        { x: t.x, y: t.y + roll }, roll === 0 ? 5.15 : 5.45, roll >= 0 ? 1 : -1);
+  // Draws to the button and to either side of it (both turns).
+  for (const [tx, ty, label] of [
+    [HOUSE.x, HOUSE.y, "draw to the button"],
+    [HOUSE.x - 34, HOUSE.y - 52, "draw top of the house"],
+    [HOUSE.x + 26, HOUSE.y + 58, "draw back of the house"],
+    [HOUSE.x - 70, HOUSE.y + 20, "draw to the four-foot"],
+  ]) {
+    for (const spin of [1, -1]) {
+      const speed = speedForDistance(distTo(tx) + 6);
+      shots.push({ label, angle: aimAt(tx, ty, spin, speed), speed, spin });
     }
   }
-  for (const g of theirs.filter(inFreeGuardZone).slice(0, 3)) {
-    add('Peel the guard', { x: g.x, y: g.y }, 6.15, g.y >= 0 ? -1 : 1);
-    add('Tick the guard aside', { x: g.x, y: g.y + (g.y >= 0 ? -0.3 : 0.3) }, 5.3, 1);
+  // Centre guard early, corner guard when already counting.
+  if (deliveryNumber <= 6 || myInHouse.length > 0) {
+    for (const gy of [CENTER_Y, CENTER_Y - 96, CENTER_Y + 96]) {
+      const gx = HOUSE.x - HOUSE.r - 96;
+      const spin = gy <= CENTER_Y ? 1 : -1;
+      const speed = speedForDistance(distTo(gx));
+      shots.push({ label: gy === CENTER_Y ? "centre guard" : "corner guard", angle: aimAt(gx, gy, spin, speed), speed, spin });
+    }
   }
-  // Come-around behind our own guard when we hold the wing.
-  for (const g of mine.filter(inFreeGuardZone).slice(0, 2)) {
-    add('Come around the guard', { x: HOUSE.x - 0.3, y: g.y * 0.75 }, 4.22, g.y >= 0 ? 1 : -1);
+  // Take-outs on the opponent's best stones, plus a peel on their guard.
+  for (const target of oppInHouse.slice(0, 3)) {
+    for (const power of [1.28, 1.5]) {
+      const speed = speedForDistance(distTo(target.x)) * power;
+      shots.push({
+        label: power > 1.4 ? "hit and roll" : "take-out",
+        angle: aimAt(target.x, target.y, target.y < CENTER_Y ? -1 : 1, speed),
+        speed, spin: target.y < CENTER_Y ? -1 : 1,
+      });
+    }
+    // Freeze: draw weight that stops touching their stone.
+    const freezeSpeed = speedForDistance(distTo(target.x) - STONE_R * 2 + 4);
+    shots.push({
+      label: "freeze on their stone",
+      angle: aimAt(target.x - STONE_R * 2, target.y, 1, freezeSpeed),
+      speed: freezeSpeed, spin: 1,
+    });
   }
-  // Last stone with hammer and nothing counting: the open draw for two.
-  if (stonesLeft === 1 && hammerTeam === team && result.team !== team) {
-    add('Hammer draw for the point', { x: HOUSE.x - 0.2, y: 0.35 }, 4.24, -1);
-    add('Hammer draw for the point', { x: HOUSE.x - 0.2, y: -0.35 }, 4.24, 1);
+  const oppGuards = opp.filter((s) => s.x > 452 && s.x < HOUSE.x - HOUSE.r);
+  if (oppGuards.length > 0 && deliveryNumber > 4) {
+    const g = oppGuards[0];
+    const speed = speedForDistance(distTo(g.x)) * 1.55;
+    shots.push({ label: "peel the guard", angle: aimAt(g.x, g.y, 1, speed), speed, spin: 1 });
   }
-  return list;
+  return shots;
 }
 
-/** Choose and slightly mis-deliver the AI's shot for this turn. */
-export function chooseAiShot(stones, team, stonesLeft, hammerTeam, level, rng = Math.random) {
-  const candidates = candidateShots(stones, team, stonesLeft, hammerTeam);
+// Choose a shot; `error` (px/s and radians sigma) is the difficulty dial.
+export function chooseAiShot(stones, team, deliveryNumber, error = 7, rng = Math.random) {
+  const before = evaluatePosition(stones, team);
   let best = null;
-  for (const c of candidates) {
-    const sim = simulateShot(stones, team, c.aim, c.weight, c.spin);
-    applySheetBoundaries(sim.stones, sim.shot);
-    // The skip values the resting house, and prefers keeping its own
-    // delivered stone in play — a blanked take-out is a wasted rock.
-    let value = positionValue(sim.stones, team);
-    if (!sim.shot.out && inHouse(sim.shot)) value += 0.3;
-    if (sim.shot.out) value -= 0.45;
-    // Depth of house beats a cleared house: every extra friendly stone in
-    // the rings is a future point the opponent must spend a rock on.
-    const myInHouse = sim.stones.filter((s) => !s.out && s.team === team && inHouse(s)).length;
-    const theirInHouse = sim.stones.filter((s) => !s.out && s.team !== team && inHouse(s)).length;
-    value += (myInHouse - theirInHouse) * 0.2;
-    // Early in the end a skip builds: guards and draws first, take-outs
-    // only when the opponent is already counting two or more.
-    const building = /Guard|Draw|Freeze|Come around/.test(c.call);
-    if (stonesLeft >= 5 && building) value += 0.38;
-    if (stonesLeft >= 5 && !building && scoreEnd(stones).points < 2) value -= 0.3;
-    if (!best || value > best.value) best = { ...c, value };
+  for (const cand of candidateShots(stones, team, deliveryNumber)) {
+    const sim = simulateShot(stones, team, HACK_X, CENTER_Y, cand.angle, cand.speed, cand.spin);
+    let value = evaluatePosition(sim.stones, team);
+    // Late in the end, protect a score; early, value building the house.
+    const result = scoreEnd(sim.stones);
+    if (deliveryNumber >= 13 && result.team === team) value += 1.2;
+    if (deliveryNumber <= 4 && cand.label.includes("guard")) value += 0.5;
+    // Early stones build the house: guards and draws first, hitting only
+    // once the opponent is counting two or the end is getting late.
+    const oppCounting = scoreEnd(stones).team !== team && scoreEnd(stones).team !== -1
+      ? scoreEnd(stones).points : 0;
+    if (deliveryNumber <= 8 && (cand.label.includes("take-out") || cand.label.includes("hit"))) {
+      value -= oppCounting >= 2 ? 0.4 : 2.6;
+    }
+    if (deliveryNumber <= 6 && cand.label.includes("draw")) value += 0.7;
+    if (!best || value > best.value) best = { ...cand, value, gain: value - before };
   }
-  const err = AI_LEVELS[level] ?? AI_LEVELS[1];
   const gauss = () => (rng() + rng() + rng() - 1.5) / 1.5;
   return {
-    call: best.call,
-    aim: best.aim + gauss() * err.angleError,
-    weight: Math.max(2.5, best.weight + gauss() * err.weightError),
+    label: best.label,
+    angle: best.angle + gauss() * error * 0.00045,
+    speed: best.speed + gauss() * error,
     spin: best.spin,
+    // Sweepers carry a guard the last few feet; a draw is left to its weight
+    // so the delivered stone rests where the simulation said it would.
+    sweep: best.label.includes("guard") && rng() < 0.8,
   };
 }

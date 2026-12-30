@@ -1,68 +1,78 @@
-// Player input: mouse aims the delivery line, the wheel (or arrow keys)
-// sets the weight, Q/E choose the turn, Space delivers, and scrubbing the
-// mouse side to side while the stone slides is the sweeping.
-import { HACK, VIEW, pxToWorld } from './rink-config.js';
+// Player input: mouse aims, wheel / W-S sets weight, Q-E picks the turn,
+// Space or click delivers, holding and scrubbing sweeps.
+import { HACK_X, CENTER_Y, MIN_WEIGHT, MAX_WEIGHT } from "./rink-config.js";
 
-export function attachInput(canvas, game) {
-  const toCanvas = (event) => {
-    const rect = canvas.getBoundingClientRect();
+export class ShotInput {
+  constructor(canvas, hooks) {
+    this.canvas = canvas;
+    this.hooks = hooks; // {onDeliver, onAnyGesture, isAiming, isMoving}
+    this.aimAngle = 0;
+    this.weight = 312; // draw weight to the button
+    this.spin = 1;
+    this.mouse = { x: 1006, y: CENTER_Y, down: false };
+    this.keys = new Set();
+    this.attach();
+  }
+
+  toGameCoords(event) {
+    const rect = this.canvas.getBoundingClientRect();
     return {
-      x: (event.clientX - rect.left) * (VIEW.width / rect.width),
-      y: (event.clientY - rect.top) * (VIEW.height / rect.height),
+      x: (event.clientX - rect.left) * (this.canvas.width / rect.width),
+      y: (event.clientY - rect.top) * (this.canvas.height / rect.height),
     };
-  };
-  canvas.addEventListener('mousemove', (event) => {
-    const p = toCanvas(event);
-    game.onMouseMove(p);
-    if (game.state.phase === 'aim' && game.isHumanTurn()) {
-      const w = pxToWorld(p.x, p.y);
-      if (w.x > HACK.x + 0.6) {
-        game.state.aim = Math.max(-0.16, Math.min(0.16, Math.atan2(w.y - HACK.y, w.x - HACK.x)));
-        game.refreshPreview();
+  }
+
+  attach() {
+    const c = this.canvas;
+    c.addEventListener("mousemove", (e) => {
+      const p = this.toGameCoords(e);
+      this.mouse.x = p.x; this.mouse.y = p.y;
+      if (this.hooks.isAiming()) {
+        const raw = Math.atan2(p.y - CENTER_Y, Math.max(60, p.x - HACK_X));
+        this.aimAngle = Math.max(-0.32, Math.min(0.32, raw));
       }
-    }
-    if (game.state.phase === 'sliding' && game.isHumanTurn()) {
-      game.state.sweeping.scrub(p.x);
-    }
-  });
-  canvas.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    if (game.state.phase === 'aim' && game.isHumanTurn()) {
-      game.adjustWeight(event.deltaY < 0 ? 0.07 : -0.07);
-    }
-  }, { passive: false });
-  canvas.addEventListener('mousedown', (event) => {
-    const p = toCanvas(event);
-    game.audio.ensure();
-    if (game.clickButton(p)) return;
-    if (game.state.phase === 'aim' && game.isHumanTurn() && p.y < 640) game.deliver();
-    else if (game.state.phase === 'endScore' || game.state.phase === 'matchOver') game.advance();
-  });
-  window.addEventListener('keydown', (event) => {
-    const s = game.state;
-    game.audio.ensure();
-    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      event.preventDefault();
-      if (s.phase === 'sliding' && game.isHumanTurn()) s.sweeping.keyMash();
-      else if (s.phase === 'aim' && game.isHumanTurn()) {
-        s.aim += event.key === 'ArrowLeft' ? -0.0016 : 0.0016;
-        game.refreshPreview();
-      }
-    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      event.preventDefault();
-      if (s.phase === 'aim' && game.isHumanTurn()) game.adjustWeight(event.key === 'ArrowUp' ? 0.05 : -0.05);
-    } else if (event.key === 'q' || event.key === 'Q') {
-      if (s.phase === 'aim') { s.spin = -1; game.refreshPreview(); }
-    } else if (event.key === 'e' || event.key === 'E') {
-      if (s.phase === 'aim') { s.spin = 1; game.refreshPreview(); }
-    } else if (event.key === ' ') {
-      event.preventDefault();
-      if (s.phase === 'aim' && game.isHumanTurn()) game.deliver();
-      else if (s.phase === 'endScore' || s.phase === 'matchOver') game.advance();
-    } else if (event.key === 'm' || event.key === 'M') {
-      game.toggleSound();
-    } else if (event.key === 'n' || event.key === 'N') {
-      game.newMatch();
-    }
-  });
+      if (this.hooks.isMoving()) this.hooks.onScrub(p.x);
+    });
+    c.addEventListener("mousedown", (e) => {
+      this.hooks.onAnyGesture();
+      this.mouse.down = true;
+      if (this.hooks.isAiming()) this.hooks.onDeliver();
+    });
+    window.addEventListener("mouseup", () => { this.mouse.down = false; });
+    c.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (this.hooks.isAiming()) this.adjustWeight(e.deltaY < 0 ? 7 : -7);
+    }, { passive: false });
+    window.addEventListener("keydown", (e) => {
+      this.hooks.onAnyGesture();
+      const key = e.key.toLowerCase();
+      if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) e.preventDefault();
+      if (e.repeat) { this.keys.add(key); return; }
+      this.keys.add(key);
+      if (key === "q") this.spin = -1;
+      if (key === "e") this.spin = 1;
+      if (key === " " && this.hooks.isAiming()) this.hooks.onDeliver();
+      this.hooks.onKey(key);
+    });
+    window.addEventListener("keyup", (e) => this.keys.delete(e.key.toLowerCase()));
+  }
+
+  adjustWeight(delta) {
+    this.weight = Math.max(MIN_WEIGHT, Math.min(MAX_WEIGHT, this.weight + delta));
+  }
+
+  // Held keys: arrows/WASD nudge aim and weight; Space sweeps.
+  poll(dt) {
+    if (!this.hooks.isAiming()) return;
+    const aimRate = 0.16 * dt;
+    if (this.keys.has("a") || this.keys.has("arrowleft")) this.aimAngle -= aimRate;
+    if (this.keys.has("d") || this.keys.has("arrowright")) this.aimAngle += aimRate;
+    this.aimAngle = Math.max(-0.32, Math.min(0.32, this.aimAngle));
+    if (this.keys.has("w") || this.keys.has("arrowup")) this.adjustWeight(150 * dt);
+    if (this.keys.has("s") || this.keys.has("arrowdown")) this.adjustWeight(-150 * dt);
+  }
+
+  get sweepingHeld() {
+    return this.mouse.down || this.keys.has(" ");
+  }
 }

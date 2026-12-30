@@ -1,51 +1,49 @@
-// Rink geometry, teams and shot-weight calibration for Aurora Granite.
-// World units are metres on a compressed arcade sheet: hack at the left,
-// house at the right, seen from directly above. One uniform scale keeps
-// the house rings and stones perfectly round on screen.
+// Aurora Granite — rink geometry and tuning constants, shared by physics, AI and rendering.
 export const VIEW = { width: 1280, height: 720 };
-export const SHEET = {
-  length: 15.2,          // metres, hack end to back boards
-  halfWidth: 3.25,       // metres from centre line to side boards
-  scale: 79,             // pixels per metre
-  originX: 46,           // pixel x of world x = 0
-  centreY: 362,          // pixel y of the centre line
-};
-export const HOUSE = { x: 12.55, y: 0, radius: 1.83 }; // the 12-foot ring
-export const HACK = { x: 1.05, y: 0 };
-export const HOG_LINE_X = 5.1;
-export const BACK_LINE_X = 14.55;
-export const TEE_LINE_X = HOUSE.x;
-export const STONE_RADIUS = 0.215;
-export const STONES_PER_END = 8;
+export const ICE = { x: 52, y: 86, w: 1176, h: 540 };
+export const CENTER_Y = ICE.y + ICE.h / 2; // 356
+export const HACK_X = 158;
+export const HOUSE = { x: 1006, y: CENTER_Y, r: 152 };
+export const HOG_X = 452;
+export const BACK_X = 1192;
+export const TEE_X = HOUSE.x;
+export const STONE_R = 17;
+export const STONES_PER_TEAM = 8;
+export const TOTAL_ENDS = 4;
+
+// Friction deceleration in px/s^2. Draw weight from the hack to the button
+// (about 850 px) needs v = sqrt(2 * a * d) ~= 310 px/s at this friction.
+export const ICE_FRICTION = 57;
+// Lateral curl acceleration at full spin, scaled up as the stone slows.
+export const CURL_STRENGTH = 7.5;
+export const RESTITUTION = 0.93;
+export const STOP_SPEED = 4;
+
+// Sweeping warms the ice: less friction (stone runs farther) and less curl
+// (the line straightens) while the brushes are working.
+export const SWEEP_FRICTION_FACTOR = 0.85;
+export const SWEEP_CURL_FACTOR = 0.4;
 
 export const TEAMS = [
-  { id: 0, name: 'CRIMSON', short: 'CRI', colour: '#d7263d', dark: '#8f1224', light: '#ff7a8a', handle: '#f4f1ea' },
-  { id: 1, name: 'AMBER', short: 'AMB', colour: '#f2a007', dark: '#9a6200', light: '#ffd166', handle: '#263238' },
+  { id: 0, name: "CRIMSON", short: "CRI", color: "#e63950", dark: "#8f1d30", light: "#ffb3c0" },
+  { id: 1, name: "AMBER", short: "AMB", color: "#f5a623", dark: "#9a6206", light: "#ffe1a8" },
 ];
 
-// Weight is release speed in m/s. The named zones are what the meter shows
-// and what the skip calls: a guard stops short of the house, draw weight
-// reaches the button, hit weight removes a stone, peel weight clears house.
 export const WEIGHT_ZONES = [
-  { name: 'GUARD', min: 2.55, max: 3.95, colour: '#57c7a3' },
-  { name: 'DRAW', min: 3.95, max: 4.55, colour: '#4db2ff' },
-  { name: 'HIT', min: 4.55, max: 5.85, colour: '#ffb703' },
-  { name: 'PEEL', min: 5.85, max: 7.1, colour: '#ef476f' },
+  { name: "GUARD", min: 205, max: 268, color: "#57c7ff" },
+  { name: "DRAW", min: 268, max: 348, color: "#5ee08a" },
+  { name: "HIT", min: 348, max: 478, color: "#ffd166" },
+  { name: "PEEL", min: 478, max: 600, color: "#ff7b72" },
 ];
-export const WEIGHT_MIN = 2.4;
-export const WEIGHT_MAX = 7.1;
+export const MIN_WEIGHT = 190;
+export const MAX_WEIGHT = 600;
 
 export function weightZoneName(speed) {
-  for (const z of WEIGHT_ZONES) if (speed >= z.min && speed < z.max) return z.name;
-  return speed < WEIGHT_ZONES[0].min ? 'SHORT' : 'PEEL';
+  for (const zone of WEIGHT_ZONES) if (speed >= zone.min && speed < zone.max) return zone.name;
+  return speed < MIN_WEIGHT + 15 ? "GUARD" : "PEEL";
 }
 
-export const worldToPx = (x, y) => ({
-  px: SHEET.originX + x * SHEET.scale,
-  py: SHEET.centreY + y * SHEET.scale,
-});
-export const pxToWorld = (px, py) => ({
-  x: (px - SHEET.originX) / SHEET.scale,
-  y: (py - SHEET.centreY) / SHEET.scale,
-});
-export const distToButton = (s) => Math.hypot(s.x - HOUSE.x, s.y - HOUSE.y);
+// Speed that stops a stone after travelling `distance` px on unswept ice.
+export function speedForDistance(distance) {
+  return Math.sqrt(2 * ICE_FRICTION * Math.max(0, distance));
+}

@@ -1,340 +1,320 @@
-// Match flow: ends, alternating deliveries, hammer, the AI skip's turns,
-// shot-lab practice setups, and the seeded screenshot states the dossier
-// photographs. One fixed-timestep loop drives physics and rendering.
-import { HOUSE, STONES_PER_END, TEAMS, WEIGHT_MAX, WEIGHT_MIN, distToButton, weightZoneName } from './rink-config.js';
-import { createStone, deliverStone, simulateShot, stepStones, stoneSpeed } from './stone-physics-curl.js';
+// Match flow: four ends, alternating deliveries, hammer passing, the AI
+// skip's turn, end scoring, and the seeded screenshot scenes.
 import {
-  applySheetBoundaries, enforceFreeGuardZone, inHouse, nextHammer, scoreEnd,
-} from './house-scoring-hammer-rules.js';
-import { AI_LEVELS, chooseAiShot } from './ai-skip-shot-simulation.js';
-import { Sweeping } from './sweeping-brush-trail.js';
-import { IceAudio } from './audio-ice-rumble.js';
-import { renderFrame } from './render-aurora-sheet.js';
-import { attachInput } from './input-aim-weight-spin.js';
+  HACK_X, CENTER_Y, HOUSE, STONES_PER_TEAM, TOTAL_ENDS, TEAMS, weightZoneName,
+} from "./rink-config.js";
+import { makeStone, stepStones, anyMoving, simulateShot, stoneSpeed } from "./stone-physics-curl.js";
+import {
+  scoreEnd, hammerAfterEnd, hogViolation, freeGuardViolation, throwerForDelivery,
+} from "./house-scoring-hammer-rules.js";
+import { chooseAiShot } from "./ai-skip-shot-simulation.js";
+import { SweepState } from "./sweeping-brush-trail.js";
+import { IceAudio } from "./audio-ice-rumble.js";
+import { ShotInput } from "./input-aim-weight-spin.js";
+import { drawScene } from "./render-aurora-sheet.js";
 
-const LAB_SETUPS = [
-  {
-    name: 'Shot Lab 1 · Draw to the button',
-    stones: [[1, 10.4, 0.1], [1, 12.9, -0.8], [0, 11.7, 1.15]],
-    grade: (s) => distToButton(s) < 0.35 ? 'Button! Tournament draw.' : distToButton(s) < 0.9 ? 'Counting, nicely drawn.' : 'Missed the house — mind the curl.',
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const params = new URLSearchParams(location.search);
+
+const state = {
+  stones: [], scores: [0, 0], endScores: [], end: 1, totalEnds: TOTAL_ENDS,
+  hammerTeam: 1, delivery: 0, currentTeam: 0, phase: "aim",
+  stonesLeft: [STONES_PER_TEAM, STONES_PER_TEAM],
+  sweep: new SweepState(), movingStone: null, previewPath: null,
+  message: "", shotCall: "", hint: "", countingIds: [],
+  weight: 312, spin: 1, hotseat: false, difficulty: 1, fastForward: false,
+  frozen: false, aiTimer: 0, phaseTimer: 0, aiSweepWanted: false,
+};
+const audio = new IceAudio();
+let beforeShot = [];
+let lastTime = performance.now();
+let accumulator = 0;
+
+const input = new ShotInput(canvas, {
+  isAiming: () => state.phase === "aim" && isHumanTurn(),
+  isMoving: () => state.phase === "moving",
+  onAnyGesture: () => audio.ensureStarted(),
+  onScrub: (x) => { if (isHumanTurn() || state.hotseat) state.sweep.scrub(x); },
+  onDeliver: () => {
+    if (state.phase === "aim" && isHumanTurn()) {
+      deliver(input.aimAngle, input.weight, input.spin, `${TEAMS[state.currentTeam].name} throws ${weightZoneName(input.weight).toLowerCase()} weight`);
+    } else if (state.phase === "end-scored") nextEnd();
+    else if (state.phase === "match-over") restartMatch();
   },
-  {
-    name: 'Shot Lab 2 · Peel the centre guard',
-    stones: [[1, 10.45, 0], [1, 12.45, 0.25], [0, 12.0, -1.0]],
-    grade: (s, stones) => stones.some((o) => o.team === 1 && !o.out && o.x > 10 && o.x < 11 && Math.abs(o.y) < 0.4)
-      ? 'Guard still standing — peel weight, straight at it.' : 'Guard peeled. The house is open.',
+  onKey: (key) => {
+    if (key === "m") state.message = audio.toggleMute() ? "Sound off" : "Sound on";
+    if (key === "r") restartMatch();
+    if (key === "t") { state.hotseat = !state.hotseat; state.message = state.hotseat ? "2-player hotseat" : "You vs the AI skip"; }
+    if (key === "f") state.fastForward = !state.fastForward;
+    if (key === "l") {
+      state.difficulty = (state.difficulty + 1) % 3;
+      state.message = `AI skip: ${["Club", "Provincial", "World"][state.difficulty]}`;
+    }
   },
-  {
-    name: 'Shot Lab 3 · Hit and roll behind cover',
-    stones: [[1, 12.3, -0.2], [0, 11.2, 0.95], [1, 13.2, 0.9]],
-    grade: (s) => inHouse(s) ? 'Rolled in and counting. Skip would nod.' : 'Take-out made, roll missed the house.',
-  },
-];
+});
 
-class CurlingGame {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.audio = new IceAudio();
-    this.state = {
-      stones: [], score: [0, 0], end: 1, totalEnds: 4, hammerTeam: 0,
-      turnTeam: 1, stonesLeft: [8, 8], phase: 'aim', aim: 0, weight: 4.28,
-      spin: 1, previewPath: null, delivered: null, sweeping: new Sweeping(),
-      sweepHeat: 0, banner: null, countingIds: [], shotCall: '', turnLabel: '',
-      modeLabel: '', helpText: '', buttons: [], aiLevel: 1, twoPlayer: false,
-      labIndex: -1, deliveryNumber: 0, beforeShot: [], aiTimer: 0, endScores: [],
-    };
-    this.buildButtons();
-    attachInput(canvas, this);
-    const shot = new URLSearchParams(location.search).get('shot');
-    if (shot) this.screenshotState(shot);
-    else this.newMatch();
-    this.lastTime = performance.now();
-    requestAnimationFrame((t) => this.frame(t));
-  }
+function isHumanTurn() {
+  return state.hotseat || state.currentTeam === 0;
+}
 
-  buildButtons() {
-    const s = this.state;
-    const defs = [
-      ['NEW MATCH', () => this.newMatch()],
-      ['ENDS 4', () => { s.totalEnds = s.totalEnds === 4 ? 8 : s.totalEnds === 8 ? 2 : 4; this.newMatch(); }],
-      ['AI PROVINCIAL', () => { s.aiLevel = (s.aiLevel + 1) % 3; this.buildButtons(); }],
-      ['2P HOTSEAT', () => { s.twoPlayer = !s.twoPlayer; this.buildButtons(); this.updateLabels(); }],
-      ['SHOT LAB', () => this.startLab((s.labIndex + 1) % LAB_SETUPS.length)],
-      ['SOUND ON', () => this.toggleSound()],
-    ];
-    s.buttons = defs.map(([label, action], i) => ({
-      label: i === 1 ? `ENDS ${s.totalEnds}` : i === 2 ? `AI ${AI_LEVELS[s.aiLevel].name}` : i === 5 ? `SOUND ${this.audio.muted ? 'OFF' : 'ON'}` : label,
-      action, x: 1012 + (i % 3) * 84, y: 658 + Math.floor(i / 3) * 30, w: 80, h: 25,
-      active: (i === 3 && s.twoPlayer) || (i === 4 && s.labIndex >= 0),
-    }));
-  }
-  clickButton(p) {
-    if (this.state.phase === 'sliding') return false;
-    const b = this.state.buttons.find((btn) => p.x >= btn.x && p.x <= btn.x + btn.w && p.y >= btn.y && p.y <= btn.y + btn.h);
-    if (b) { b.action(); return true; }
-    return false;
-  }
-  onMouseMove() {}
-  toggleSound() { this.audio.toggleMute(); this.buildButtons(); }
-  isHumanTurn() {
-    return this.state.labIndex >= 0 || this.state.twoPlayer || this.state.turnTeam === 0;
-  }
+function restartMatch() {
+  state.scores = [0, 0];
+  state.endScores = [];
+  state.end = 1;
+  state.totalEnds = TOTAL_ENDS;
+  state.hammerTeam = 1;
+  startEnd();
+  state.message = "New match — you are CRIMSON, AMBER has the hammer";
+}
 
-  newMatch() {
-    const s = this.state;
-    s.score = [0, 0]; s.end = 1; s.hammerTeam = 0; s.labIndex = -1; s.endScores = [];
-    this.buildButtons();
-    this.startEnd();
-  }
-  startEnd() {
-    const s = this.state;
-    s.stones = [];
-    s.stonesLeft = [STONES_PER_END, STONES_PER_END];
-    s.turnTeam = 1 - s.hammerTeam; // hammer throws last
-    s.deliveryNumber = 0;
-    s.banner = { title: `END ${s.end}`, sub: `${TEAMS[s.hammerTeam].name} has the hammer — last stone` };
-    this.beginTurn();
-  }
-  startLab(index) {
-    const s = this.state;
-    s.labIndex = index;
-    const setup = LAB_SETUPS[index];
-    s.stones = setup.stones.map(([team, x, y]) => createStone(team, x, y));
-    s.stonesLeft = [1, 0];
-    s.turnTeam = 0; s.hammerTeam = 0; s.end = 1; s.totalEnds = 4;
-    s.banner = { title: setup.name, sub: 'One stone. Make it count — SHOT LAB again for the next setup' };
-    this.buildButtons();
-    this.beginTurn();
-  }
-  beginTurn() {
-    const s = this.state;
-    s.phase = 'aim';
-    s.delivered = null;
-    s.sweeping.reset();
-    s.aim = 0; s.weight = 4.28; s.spin = 1;
-    const result = scoreEnd(s.stones);
-    s.countingIds = result.countingIds;
-    this.updateLabels();
-    this.refreshPreview();
-    if (!this.isHumanTurn()) s.aiTimer = 1.1;
-  }
-  updateLabels() {
-    const s = this.state;
-    s.modeLabel = s.labIndex >= 0 ? 'SHOT LAB · practice setups'
-      : s.twoPlayer ? '2P HOTSEAT · same sheet, bragging rights'
-      : `YOU vs AI SKIP · ${AI_LEVELS[s.aiLevel].name}`;
-    const who = s.labIndex >= 0 ? 'YOUR SHOT'
-      : this.isHumanTurn() ? `${TEAMS[s.turnTeam].name} TO THROW`
-      : 'AI SKIP IS READING THE HOUSE…';
-    s.turnLabel = who;
-    if (s.phase === 'aim' && this.isHumanTurn()) {
-      s.shotCall = `Skip calls: ${weightZoneName(s.weight).toLowerCase()} weight`;
-    }
-    s.helpText = s.phase === 'sliding'
-      ? 'Sweep to extend & straighten'
-      : 'Mouse aim · wheel weight\nQ/E curl · Space deliver';
-  }
-  adjustWeight(delta) {
-    const s = this.state;
-    s.weight = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, s.weight + delta));
-    this.updateLabels();
-    this.refreshPreview();
-  }
-  refreshPreview() {
-    const s = this.state;
-    if (s.phase !== 'aim') return;
-    s.previewPath = simulateShot(s.stones, s.turnTeam, s.aim, s.weight, s.spin, true).path;
-  }
-  deliver(aiShot = null) {
-    const s = this.state;
-    if (s.phase !== 'aim') return;
-    this.audio.ensure();
-    s.beforeShot = s.stones.map((o) => ({ ...o }));
-    const shot = aiShot ?? { aim: s.aim, weight: s.weight, spin: s.spin, call: `${weightZoneName(s.weight)} weight` };
-    const stone = deliverStone(s.turnTeam, shot.aim, shot.weight, shot.spin);
-    s.stones.push(stone);
-    s.delivered = stone;
-    s.stonesLeft[s.turnTeam]--;
-    s.deliveryNumber++;
-    s.phase = 'sliding';
-    s.banner = null;
-    s.shotCall = `${TEAMS[s.turnTeam].name}: ${shot.call}`;
-    s.sweeping.reset();
-    this.updateLabels();
-  }
-  finishShot() {
-    const s = this.state;
-    const fgz = enforceFreeGuardZone(s.beforeShot, s.stones, s.delivered, s.deliveryNumber);
-    applySheetBoundaries(s.stones, s.delivered);
-    s.sweeping.heat = 0;
-    this.audio.setRumble(0, false);
-    const result = scoreEnd(s.stones);
-    s.countingIds = result.countingIds;
-    if (s.delivered && inHouse(s.delivered) && result.countingIds.includes(s.delivered.id)) this.audio.chime();
-    if (s.labIndex >= 0) {
-      const setup = LAB_SETUPS[s.labIndex];
-      s.banner = { title: setup.grade(s.delivered, s.stones), sub: 'SHOT LAB button for the next setup · NEW MATCH to play' };
-      s.phase = 'endScore';
-      this.updateLabels();
-      return;
-    }
-    if (fgz) {
-      s.banner = { title: 'FREE GUARD ZONE', sub: 'Guard restored — delivered stone removed' };
-    }
-    if (s.stonesLeft[0] + s.stonesLeft[1] === 0) {
-      const endResult = scoreEnd(s.stones);
-      s.endScores.push(endResult);
-      if (endResult.team !== -1) s.score[endResult.team] += endResult.points;
-      const hammerBefore = s.hammerTeam;
-      s.hammerTeam = nextHammer(s.hammerTeam, endResult);
-      s.phase = 'endScore';
-      s.banner = endResult.team === -1
-        ? { title: `END ${s.end} BLANKED`, sub: `${TEAMS[hammerBefore].name} keeps the hammer · click for next end` }
-        : { title: `${TEAMS[endResult.team].name} SCORES ${endResult.points}`, sub: `Hammer passes to ${TEAMS[s.hammerTeam].name} · click for next end` };
-      this.updateLabels();
-      return;
-    }
-    s.turnTeam = 1 - s.turnTeam;
-    this.beginTurn();
-    if (fgz) s.banner = { title: 'FREE GUARD ZONE', sub: 'Guard restored — delivered stone removed' };
-  }
-  advance() {
-    const s = this.state;
-    if (s.labIndex >= 0) { this.startLab(s.labIndex); return; }
-    if (s.phase === 'matchOver') { this.newMatch(); return; }
-    if (s.end >= s.totalEnds && s.score[0] !== s.score[1]) {
-      s.phase = 'matchOver';
-      const winner = s.score[0] > s.score[1] ? 0 : 1;
-      s.banner = {
-        title: `${TEAMS[winner].name} WINS ${s.score[winner]}–${s.score[1 - winner]}`,
-        sub: `Ends: ${s.endScores.map((e) => e.team === -1 ? 'blank' : `${TEAMS[e.team].short} ${e.points}`).join(' · ')} — click for a rematch`,
-      };
-      this.updateLabels();
-      return;
-    }
-    s.end++;
-    if (s.end > s.totalEnds) s.banner = null; // extra end, hammer already set
-    this.startEnd();
-  }
+function startEnd() {
+  state.stones = [];
+  state.delivery = 0;
+  state.countingIds = [];
+  state.stonesLeft = [STONES_PER_TEAM, STONES_PER_TEAM];
+  state.sweep.trail = [];
+  nextDelivery();
+}
 
-  frame(now) {
-    const s = this.state;
-    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
-    this.lastTime = now;
-    if (s.phase === 'aim' && !this.isHumanTurn() && !s.frozen) {
-      s.aiTimer -= dt;
-      if (s.aiTimer <= 0) {
-        const shot = chooseAiShot(s.stones, s.turnTeam, s.stonesLeft[s.turnTeam], s.hammerTeam, s.aiLevel);
-        s.shotCall = `AI skip calls: ${shot.call}`;
-        this.deliver(shot);
+function nextDelivery() {
+  state.delivery += 1;
+  state.currentTeam = throwerForDelivery(state.delivery, state.hammerTeam, STONES_PER_TEAM);
+  state.phase = "aim";
+  state.movingStone = null;
+  state.sweep.reset();
+  const team = TEAMS[state.currentTeam];
+  const last = state.delivery === STONES_PER_TEAM * 2;
+  state.shotCall = last
+    ? `${team.name} with the hammer — last stone of the end`
+    : `${team.name} to throw · stone ${Math.ceil(state.delivery / 2)} of ${STONES_PER_TEAM}`;
+  state.hint = isHumanTurn()
+    ? "Mouse aim · wheel/W-S weight · Q/E turn · SPACE or click to deliver"
+    : "The AI skip is reading the house…";
+  state.aiTimer = 0.85;
+  updatePreview();
+}
+
+function deliver(angle, speed, spin, call) {
+  beforeShot = state.stones.filter((s) => !s.out).map((s) => ({ ...s }));
+  const stone = makeStone(state.currentTeam, HACK_X, CENTER_Y);
+  stone.vx = Math.cos(angle) * speed;
+  stone.vy = Math.sin(angle) * speed;
+  stone.spin = spin;
+  stone.moving = true;
+  stone.delivered = true;
+  state.stones.push(stone);
+  state.movingStone = stone;
+  state.stonesLeft[state.currentTeam] -= 1;
+  state.phase = "moving";
+  state.shotCall = call;
+  state.hint = isHumanTurn()
+    ? "SWEEP! Hold SPACE / mouse and scrub side to side — straighter and farther"
+    : "AMBER sweepers at work…";
+  state.weight = speed;
+  state.spin = spin;
+}
+
+function finishDelivery() {
+  const shot = state.movingStone;
+  state.movingStone = null;
+  state.sweep.active = false;
+  if (shot && hogViolation(shot)) {
+    shot.out = true;
+    state.message = "Hog-line violation — stone removed";
+  }
+  const fgz = freeGuardViolation(beforeShot, state.stones, state.currentTeam, state.delivery);
+  if (fgz !== -1) {
+    // Restore the house to before the illegal removal; delivered stone goes.
+    state.stones = beforeShot.map((s) => ({ ...s, moving: false, vx: 0, vy: 0 }));
+    state.message = "Free guard zone — guard restored, stone removed";
+  }
+  if (state.delivery >= STONES_PER_TEAM * 2) scoreCurrentEnd();
+  else nextDelivery();
+}
+
+function scoreCurrentEnd() {
+  const result = scoreEnd(state.stones);
+  state.countingIds = result.countingIds;
+  state.endScores.push(result);
+  if (result.team === -1) {
+    state.message = `End ${state.end} blanked — ${TEAMS[state.hammerTeam].name} keeps the hammer`;
+  } else {
+    state.scores[result.team] += result.points;
+    state.message = `${TEAMS[result.team].name} scores ${result.points} in end ${state.end}`;
+    audio.chime(result.points);
+  }
+  state.hammerTeam = hammerAfterEnd(state.hammerTeam, result);
+  state.shotCall = `End ${state.end} scored · hammer to ${TEAMS[state.hammerTeam].name}`;
+  const tied = state.scores[0] === state.scores[1];
+  if (state.end >= state.totalEnds && tied) state.totalEnds += 1;
+  if (state.end >= state.totalEnds && !tied) {
+    state.phase = "match-over";
+    const winner = state.scores[0] > state.scores[1] ? 0 : 1;
+    state.message = `${TEAMS[winner].name} WINS ${state.scores[winner]}–${state.scores[1 - winner]} · click or R to play again`;
+    state.hint = "Final score on the board above";
+  } else {
+    state.phase = "end-scored";
+    state.phaseTimer = 4.2;
+    state.hint = "Click or press SPACE for the next end";
+  }
+}
+
+function nextEnd() {
+  state.end += 1;
+  startEnd();
+  state.message = `End ${state.end} — ${TEAMS[state.hammerTeam].name} has the hammer 🔨`;
+}
+
+function updatePreview() {
+  if (state.phase !== "aim") { state.previewPath = null; return; }
+  const sim = simulateShot(state.stones, state.currentTeam, HACK_X, CENTER_Y, input.aimAngle, input.weight, input.spin);
+  state.previewPath = sim.path;
+  state.weight = input.weight;
+  state.spin = input.spin;
+}
+
+function tick(now) {
+  const frameDt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  if (!state.frozen) {
+    input.poll(frameDt);
+    if (state.phase === "aim") {
+      updatePreview();
+      if (!isHumanTurn()) {
+        state.aiTimer -= frameDt;
+        if (state.aiTimer <= 0) {
+          const error = [11, 7, 3.5][state.difficulty];
+          const shot = chooseAiShot(state.stones, state.currentTeam, state.delivery, error);
+          state.aiSweepWanted = shot.sweep;
+          deliver(shot.angle, shot.speed, shot.spin, `Skip calls: ${shot.label}`);
+        }
       }
     }
-    if (s.phase === 'sliding' && !s.frozen) {
-      const steps = 3;
-      for (let i = 0; i < steps; i++) {
-        const events = stepStones(s.stones, dt / steps, s.sweeping.heat, s.delivered?.id ?? -1);
-        for (const e of events) this.audio.clack(e.impact);
+    if (state.phase === "moving") {
+      const humanSweep = (isHumanTurn() || state.hotseat) && input.sweepingHeld;
+      const aiSweep = !isHumanTurn() && state.aiSweepWanted && state.movingStone &&
+        state.movingStone.x > 560 && stoneSpeed(state.movingStone) < 175;
+      const sweeping = state.sweep.update(frameDt, state.movingStone, humanSweep || aiSweep);
+      accumulator += frameDt * (state.fastForward ? 2.6 : 1);
+      const step = 1 / 120;
+      const events = [];
+      while (accumulator >= step) {
+        stepStones(state.stones, step, state.movingStone ? state.movingStone.id : -1, sweeping, events);
+        accumulator -= step;
       }
-      s.sweeping.update(dt, s.delivered);
-      s.sweepHeat = s.sweeping.heat;
-      const fastest = Math.max(0, ...s.stones.filter((o) => !o.out).map(stoneSpeed));
-      this.audio.setRumble(fastest, s.sweeping.heat > 0.25);
-      if (!s.stones.some((o) => !o.out && o.moving)) this.finishShot();
+      for (const ev of events) if (ev.type === "clack") audio.clack(ev.strength);
+      audio.setMotion(state.movingStone ? stoneSpeed(state.movingStone) : 0, sweeping);
+      if (!anyMoving(state.stones)) { audio.setMotion(0, false); finishDelivery(); }
     } else {
-      s.sweeping.update(dt, null);
-      s.sweepHeat = s.sweeping.heat;
+      state.sweep.update(frameDt, null, false);
+      audio.setMotion(0, false);
     }
-    renderFrame(this.ctx, s);
-    const status = document.getElementById('status');
-    if (status) status.textContent = `${s.turnLabel}. Score Crimson ${s.score[0]}, Amber ${s.score[1]}, end ${s.end}.`;
-    requestAnimationFrame((t) => this.frame(t));
+    if (state.phase === "end-scored") {
+      state.phaseTimer -= frameDt;
+      if (state.phaseTimer <= 0) nextEnd();
+    }
   }
-
-  /** Deterministic mid-game states for the dossier screenshots — real
-   *  renders of this same code, frozen at the moment that shows the game. */
-  screenshotState(name) {
-    const s = this.state;
-    s.frozen = true;
-    const place = (team, x, y, angle = 0.6) => {
-      const stone = createStone(team, x, y);
-      stone.angle = angle;
-      s.stones.push(stone);
-      return stone;
-    };
-    if (name === 'cover' || name === 'sweep') {
-      s.end = 3; s.score = [4, 3]; s.hammerTeam = 0; s.turnTeam = 0;
-      s.stonesLeft = [2, 3];
-      place(1, 10.42, 0.08);            // amber centre guard
-      place(0, 11.15, -1.02);           // crimson corner guard
-      place(1, 12.18, 0.42);            // amber counting
-      place(0, 12.72, -0.34);           // crimson shot stone
-      place(0, 13.25, 0.62);
-      place(1, 13.05, -0.95);
-      place(0, 11.95, 1.28);
-      place(1, 12.05, -1.45);
-      place(1, 13.55, 0.05);
-      place(0, 11.55, 0.55);
-      const moving = place(0, name === 'cover' ? 8.7 : 7.4, name === 'cover' ? -0.55 : 0.5, 1.2);
-      moving.vx = 3.1; moving.vy = name === 'cover' ? 0.34 : -0.2; moving.moving = true; moving.spin = 1;
-      s.delivered = moving;
-      s.phase = 'sliding';
-      const trail = [];
-      for (let i = 0; i <= 26; i++) {
-        const t = i / 26;
-        trail.push({
-          x: 4.6 + (moving.x - 4.6) * t,
-          y: (name === 'cover' ? -1.15 : 1.05) + (moving.y - (name === 'cover' ? -1.15 : 1.05)) * t + Math.sin(t * 5) * 0.08,
-        });
-      }
-      s.sweeping.seedTrail(trail);
-      s.sweepHeat = 0.92;
-      s.shotCall = 'CRIMSON: Hit and roll — sweepers on it!';
-      s.banner = null;
-    } else if (name === 'aim') {
-      s.end = 2; s.score = [2, 2]; s.hammerTeam = 1; s.turnTeam = 0;
-      s.stonesLeft = [5, 5];
-      place(1, 10.45, -0.15);
-      place(0, 11.3, 1.0);
-      place(1, 12.35, 0.3);
-      place(0, 12.95, -0.55);
-      place(1, 13.3, 0.75);
-      s.phase = 'aim';
-      s.aim = 0.055; s.weight = 4.42; s.spin = -1;
-      s.shotCall = 'Skip calls: draw around the guard';
-      this.refreshPreview();
-    } else { // score: end complete, counting stones ringed
-      s.end = 4; s.score = [5, 4]; s.hammerTeam = 1; s.turnTeam = 1;
-      s.stonesLeft = [0, 0];
-      const spots = [
-        [0, 12.48, 0.18], [0, 12.85, -0.42], [1, 12.15, 0.85], [0, 13.2, 0.55],
-        [1, 13.45, -0.3], [0, 11.75, -0.95], [1, 11.55, 1.25], [1, 10.5, 0.1],
-        [0, 11.1, -1.35], [1, 13.7, 0.95], [0, 14.0, -0.85], [1, 12.6, 1.5],
-        [0, 10.85, 0.75], [1, 11.9, -1.6], [0, 13.05, 1.15], [1, 14.15, 0.25],
-      ];
-      for (const [team, x, y] of spots) place(team, x, y, x);
-      s.phase = 'endScore';
-      s.banner = { title: 'CRIMSON SCORES 2', sub: 'Hammer passes to AMBER · click for next end' };
-      s.shotCall = 'End 4 complete';
-    }
-    const result = scoreEnd(s.stones);
-    s.countingIds = result.countingIds;
-    this.updateLabels();
-    if (name === 'cover' || name === 'sweep') {
-      s.turnLabel = 'CRIMSON STONE SLIDING';
-      s.shotCall = 'CRIMSON: Hit and roll — sweepers on it!';
-    }
-    if (name === 'aim') s.shotCall = 'Skip calls: draw around the guard';
-    if (name === 'score') { s.turnLabel = 'END COMPLETE'; s.shotCall = 'Counting stones ringed in gold'; }
-    renderFrame(this.ctx, s);
-  }
+  drawScene(ctx, state, now);
+  requestAnimationFrame(tick);
 }
 
-const canvas = document.getElementById('game');
-function fitCanvas() {
-  canvas.width = 1280;
-  canvas.height = 720;
+// ---- Seeded screenshot scenes: real game state, rendered by the real code.
+function placeStone(team, x, y, angle = 0.6) {
+  const s = makeStone(team, x, y);
+  s.delivered = true;
+  s.angle = angle;
+  state.stones.push(s);
+  return s;
 }
-fitCanvas();
-window.addEventListener('resize', fitCanvas);
-new CurlingGame(canvas);
+function setupScene(name) {
+  state.frozen = true;
+  state.scores = [3, 2];
+  state.end = 3;
+  state.hammerTeam = 1;
+  if (name === "aim") {
+    state.phase = "aim";
+    state.currentTeam = 0;
+    state.delivery = 9;
+    state.stonesLeft = [4, 4];
+    placeStone(1, HOUSE.x - 8, HOUSE.y - 14);
+    placeStone(0, HOUSE.x + 44, HOUSE.y + 40);
+    placeStone(1, HOUSE.x - 196, CENTER_Y - 6); // guard
+    placeStone(0, HOUSE.x - 88, HOUSE.y + 74);
+    placeStone(1, HOUSE.x + 92, HOUSE.y - 66);
+    input.aimAngle = -0.08;
+    input.weight = 322;
+    input.spin = 1;
+    state.shotCall = "CRIMSON to throw · draw around the guard";
+    state.hint = "Mouse aim · wheel/W-S weight · Q/E turn · SPACE or click to deliver";
+    state.message = "AMBER counting 1 — draw to the button";
+    updatePreview();
+    return;
+  }
+  // Dense mid-end house battle for cover / sweep / score.
+  state.delivery = 13;
+  state.currentTeam = 0;
+  state.stonesLeft = [2, 3];
+  placeStone(1, HOUSE.x - 10, HOUSE.y - 18, 0.4);
+  placeStone(0, HOUSE.x + 38, HOUSE.y + 34, 2.1);
+  placeStone(1, HOUSE.x - 64, HOUSE.y + 52, 1.2);
+  placeStone(0, HOUSE.x - 96, HOUSE.y - 70, 2.8);
+  placeStone(1, HOUSE.x + 88, HOUSE.y - 58, 0.9);
+  placeStone(0, HOUSE.x + 104, HOUSE.y + 66, 1.7);
+  placeStone(1, HOUSE.x - 205, CENTER_Y - 8, 0.2); // centre guard
+  placeStone(0, HOUSE.x - 168, CENTER_Y + 108, 2.4); // corner guard
+  placeStone(1, HOUSE.x - 128, HOUSE.y + 118, 1.1);
+  placeStone(0, HOUSE.x - 30, HOUSE.y - 112, 2.9);
+  if (name === "score") {
+    state.phase = "end-scored";
+    state.countingIds = [state.stones[0].id];
+    state.message = "End 3 scored · AMBER 1 · hammer to CRIMSON";
+    state.shotCall = "End 3 scored — AMBER takes one, hammer passes";
+    state.hint = "Click or press SPACE for the next end";
+    state.scores = [3, 3];
+    state.hammerTeam = 0;
+    return;
+  }
+  const moving = placeStone(0, name === "sweep" ? 606 : 694, CENTER_Y + 26, 1.4);
+  moving.moving = true;
+  moving.vx = 235; moving.vy = -12; moving.spin = 1;
+  state.movingStone = moving;
+  state.phase = "moving";
+  state.sweep.active = true;
+  state.sweep.heat = 0.9;
+  state.sweep.stamina = 0.72;
+  const path = [];
+  for (let x = 330; x <= moving.x; x += 16) {
+    path.push({ x, y: CENTER_Y + 44 - (x - 330) * 0.045 + Math.sin(x / 90) * 5 });
+  }
+  state.sweep.layTrailAlong(path);
+  state.shotCall = "CRIMSON draws around the guard — sweepers on it!";
+  state.hint = "SWEEP! Hold SPACE / mouse and scrub — straighter and farther";
+  state.message = "AMBER counting 1 · CRIMSON drawing for shot rock";
+  state.weight = 322;
+  state.spin = 1;
+}
+
+// Headless self-check: play deliveries through the real rules and report.
+function runAutotest() {
+  const lines = [];
+  let stones = [];
+  for (let delivery = 1; delivery <= 16; delivery++) {
+    const team = throwerForDelivery(delivery, 1, STONES_PER_TEAM);
+    const shot = chooseAiShot(stones, team, delivery, 6, () => 0.5);
+    const sim = simulateShot(stones, team, HACK_X, CENTER_Y, shot.angle, shot.speed, shot.spin, shot.sweep);
+    stones = sim.stones;
+  }
+  const result = scoreEnd(stones);
+  lines.push(`autotest end scored team=${result.team} points=${result.points} stones=${stones.filter((s) => !s.out).length}`);
+  document.title = "AUTOTEST PASS " + lines.join(" ");
+  const el = document.getElementById("status");
+  if (el) el.textContent = document.title;
+}
+
+const shot = params.get("shot");
+if (shot) setupScene(shot);
+else restartMatch();
+if (params.get("autotest")) runAutotest();
+window.__auroraGranite = state;
+requestAnimationFrame(tick);

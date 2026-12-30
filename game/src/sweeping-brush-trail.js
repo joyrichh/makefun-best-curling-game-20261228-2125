@@ -1,58 +1,71 @@
-// Sweeping: two sweepers work the ice ahead of the stone. Scrubbing the
-// mouse (or mashing the arrow keys) builds sweep heat; heat polishes the
-// path, cutting friction and holding the line — and leaves the frost
-// brush trail and ice spray you see behind the stone.
-export class Sweeping {
+// Sweeping: brush work in front of a moving stone. It warms the ice so the
+// stone runs farther and curls less, and it leaves a frost trail behind.
+export class SweepState {
   constructor() {
-    this.heat = 0;          // 0..1 current sweeping strength
-    this.trail = [];        // frost streak points {x, y, life, width}
-    this.spray = [];        // ice particles {x, y, vx, vy, life}
-    this.lastMouseX = null;
-    this.phase = 0;         // broom stroke animation phase
+    this.active = false;
+    this.heat = 0; // 0..1 how worked the ice in front of the stone is
+    this.stamina = 1;
+    this.trail = []; // frost marks {x, y, life, width}
+    this.spray = []; // ice crystals kicked up by the brushes
+    this.lastScrubX = null;
+    this.scrubEnergy = 0;
   }
-  reset() { this.heat = 0; this.trail = []; this.spray = []; this.lastMouseX = null; }
 
-  /** Feed mouse movement while a stone slides: fast side-to-side scrubbing
-   *  is what heats the ice. */
+  reset() {
+    this.active = false;
+    this.heat = 0;
+    this.stamina = Math.min(1, this.stamina + 0.35);
+    this.lastScrubX = null;
+    this.scrubEnergy = 0;
+  }
+
+  // Mouse scrubbing: fast side-to-side movement in front of the stone.
   scrub(mouseX) {
-    if (this.lastMouseX !== null) {
-      const speed = Math.abs(mouseX - this.lastMouseX);
-      this.heat = Math.min(1, this.heat + speed / 900);
+    if (this.lastScrubX !== null) {
+      this.scrubEnergy = Math.min(1.4, this.scrubEnergy + Math.abs(mouseX - this.lastScrubX) / 90);
     }
-    this.lastMouseX = mouseX;
+    this.lastScrubX = mouseX;
   }
-  keyMash() { this.heat = Math.min(1, this.heat + 0.16); }
 
-  /** Advance one frame; stone is the sliding stone or null. */
-  update(dt, stone) {
-    this.phase += dt * (4 + this.heat * 14);
-    this.heat = Math.max(0, this.heat - dt * 0.55);
-    if (stone && stone.moving && this.heat > 0.08) {
-      const back = 0.34;
+  // holding: Space / mouse held down, or an AI sweeper at work.
+  update(dt, stone, holding, rng = Math.random) {
+    this.scrubEnergy = Math.max(0, this.scrubEnergy - dt * 2.6);
+    const want = holding || this.scrubEnergy > 0.25;
+    this.active = Boolean(want && stone && stone.moving && this.stamina > 0.02);
+    if (this.active) {
+      this.stamina = Math.max(0, this.stamina - dt * 0.16);
+      this.heat = Math.min(1, this.heat + dt * 3.2);
+      const ahead = 34;
       const speed = Math.hypot(stone.vx, stone.vy) || 1;
-      const bx = stone.x - (stone.vx / speed) * back;
-      const by = stone.y - (stone.vy / speed) * back;
-      this.trail.push({ x: bx, y: by, life: 1, width: 0.16 + this.heat * 0.3 });
-      if (this.trail.length > 260) this.trail.shift();
+      const ux = stone.vx / speed, uy = stone.vy / speed;
+      const bx = stone.x + ux * ahead, by = stone.y + uy * ahead;
+      this.trail.push({ x: bx, y: by, life: 1, width: 30 + this.heat * 16, angle: Math.atan2(uy, ux) });
+      if (this.trail.length > 340) this.trail.splice(0, this.trail.length - 340);
       for (let i = 0; i < 3; i++) {
         this.spray.push({
-          x: bx + (Math.random() - 0.5) * 0.4, y: by + (Math.random() - 0.5) * 0.4,
-          vx: -stone.vx * 0.22 + (Math.random() - 0.5) * 0.8,
-          vy: (Math.random() - 0.5) * 1.6, life: 0.5 + Math.random() * 0.4,
+          x: bx + (rng() - 0.5) * 34, y: by + (rng() - 0.5) * 34,
+          vx: -ux * (30 + rng() * 70) + (rng() - 0.5) * 60,
+          vy: -uy * (30 + rng() * 70) + (rng() - 0.5) * 60,
+          life: 0.55 + rng() * 0.4,
         });
       }
+    } else {
+      this.heat = Math.max(0, this.heat - dt * 1.8);
+      this.stamina = Math.min(1, this.stamina + dt * 0.05);
     }
-    for (const t of this.trail) t.life -= dt * 0.16;
-    this.trail = this.trail.filter((t) => t.life > 0);
+    for (const mark of this.trail) mark.life -= dt * 0.16;
+    this.trail = this.trail.filter((m) => m.life > 0);
     for (const p of this.spray) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
     this.spray = this.spray.filter((p) => p.life > 0);
+    return this.active;
   }
 
-  /** Seed a ready-made brush trail for screenshot states. */
-  seedTrail(points) {
-    this.trail = points.map((p, i) => ({
-      x: p.x, y: p.y, life: 0.45 + 0.55 * (i / Math.max(1, points.length - 1)), width: 0.34,
-    }));
-    this.heat = 0.92;
+  // Pre-lay a frost trail along a path (screenshot scenes, AI deliveries).
+  layTrailAlong(path) {
+    for (let i = 0; i < path.length; i++) {
+      const p = path[i];
+      const q = path[Math.min(path.length - 1, i + 1)];
+      this.trail.push({ x: p.x, y: p.y, life: 0.55 + 0.45 * (i / path.length), width: 40, angle: Math.atan2(q.y - p.y, q.x - p.x) });
+    }
   }
 }
